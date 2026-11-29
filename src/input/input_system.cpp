@@ -337,6 +337,9 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   if (!any) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
+  if (state_filter_) {
+    state_filter_(user_index, merged);
+  }
   if (out_state) {
     *out_state = merged;
   }

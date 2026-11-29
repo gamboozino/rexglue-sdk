@@ -45,6 +45,11 @@ class InputSystem : public system::IInputSystem {
   // Whether one of the app's overlays (debug, console, settings) is open.
   void SetOverlayOpenCallback(std::function<bool()> callback) { overlay_open_ = std::move(callback); }
   bool IsOverlayOpen() const { return overlay_open_ && overlay_open_(); }
+  // Called on each user's merged state before GetState returns it (the
+  // title's own button remapping).
+  void SetStateFilter(std::function<void(uint32_t user_index, X_INPUT_STATE& state)> filter) {
+    state_filter_ = std::move(filter);
+  }
 
   /// Replaces any previous assignment. Call before the guest starts polling.
   void SetDeviceAssignment(std::unique_ptr<DeviceAssignment> assignment);
@@ -60,6 +65,7 @@ class InputSystem : public system::IInputSystem {
 
  private:
   std::function<bool()> overlay_open_;
+  std::function<void(uint32_t, X_INPUT_STATE&)> state_filter_;
   /// Re-enumerates every driver and notifies the assignment when the set
   /// changed.
   void RefreshDevices();
