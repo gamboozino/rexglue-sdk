@@ -146,6 +146,9 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
               license_mask_ptr](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
     X_RESULT result = X_ERROR_INVALID_PARAMETER;
     kDispositionState disposition = kDispositionState::Unknown;
+    bool replaced = false;  // (ReplaceContent made and mounted it already)
+    // A package left half written by a game that stopped: its copy before put back.
+    content_manager->RestoreReplaced(xuid, content_data);
     switch (flags & 0xF) {
       case 1:  // CREATE_NEW
                // Fail if exists.
@@ -163,11 +166,26 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
         // A package that can't be deleted (a file in it held open a moment,
         // on Windows by antivirus or sync) is opened and written over
         // instead: the save still goes through.
-        if (content_manager->ContentExists(xuid, content_data) &&
-            content_manager->DeleteContent(xuid, content_data) != X_ERROR_SUCCESS) {
-          disposition = content_manager->ContentExists(xuid, content_data) ? kDispositionState::Open
-                                                                           : kDispositionState::Create;
-          break;
+        // The old package moved aside until the new one is closed (a game
+        // stopped while writing keeps its old save); one that can't be moved
+        // is deleted as before.
+        if (content_manager->ContentExists(xuid, content_data)) {
+          X_RESULT replace = content_manager->ReplaceContent(root_name, xuid, content_data);
+          if (replace == X_ERROR_SUCCESS) {
+            disposition = kDispositionState::Create;
+            replaced = true;
+            break;
+          }
+          if (replace == X_ERROR_ALREADY_EXISTS) {
+            disposition = kDispositionState::Open;  // (an old copy kept: written over)
+            break;
+          }
+          if (content_manager->DeleteContent(xuid, content_data) != X_ERROR_SUCCESS) {
+            disposition = content_manager->ContentExists(xuid, content_data)
+                              ? kDispositionState::Open
+                              : kDispositionState::Create;
+            break;
+          }
         }
         disposition = kDispositionState::Create;
         break;
@@ -193,7 +211,13 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
           result = X_ERROR_PATH_NOT_FOUND;
         } else {
           content_manager->CloseContent(root_name);
-          if (content_manager->DeleteContent(xuid, content_data) != X_ERROR_SUCCESS) {
+          X_RESULT replace = content_manager->ReplaceContent(root_name, xuid, content_data);
+          if (replace == X_ERROR_SUCCESS) {
+            disposition = kDispositionState::Create;
+            replaced = true;
+          } else if (replace == X_ERROR_ALREADY_EXISTS) {
+            disposition = kDispositionState::Open;
+          } else if (content_manager->DeleteContent(xuid, content_data) != X_ERROR_SUCCESS) {
             // As CREATE_ALWAYS: opened and written over.
             disposition = content_manager->ContentExists(xuid, content_data) ? kDispositionState::Open
                                                                              : kDispositionState::Create;
@@ -209,13 +233,16 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
 
     uint32_t content_license = 0;
     if (disposition == kDispositionState::Create) {
-      result = content_manager->CreateContent(root_name, xuid, content_data);
+      result = replaced ? X_ERROR_SUCCESS : content_manager->CreateContent(root_name, xuid, content_data);
       // Its failures are Win32 codes, which XSUCCEEDED counts as success.
       if (result == X_ERROR_SUCCESS) {
         content_manager->WriteContentHeaderFile(xuid, content_data);
       }
     } else if (disposition == kDispositionState::Open) {
       result = content_manager->OpenContent(root_name, xuid, content_data, content_license);
+      if (result == X_ERROR_SUCCESS && ((flags & 0xF) == 2 || (flags & 0xF) == 5)) {
+        content_manager->AdoptReplaced(root_name, xuid, content_data);
+      }
     }
 
     if (license_mask_ptr && result == X_ERROR_SUCCESS) {
@@ -272,6 +299,8 @@ u32 XamContentOpenFile_entry(u32 user_index, mapped_string root_name, mapped_str
 
 u32 XamContentFlush_entry(mapped_string root_name, mapped_void overlapped_ptr) {
   X_RESULT result = X_ERROR_SUCCESS;
+  // (flushed: the package written again is complete, its old copy goes)
+  REX_KERNEL_STATE()->content_manager()->CommitReplaced(root_name.value());
   if (overlapped_ptr) {
     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(), result);
     return X_ERROR_IO_PENDING;

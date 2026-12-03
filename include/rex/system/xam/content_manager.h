@@ -162,6 +162,22 @@ class ContentManager {
   X_RESULT SetContentThumbnail(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
                                std::vector<uint8_t> buffer);
   X_RESULT DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  // CREATE_ALWAYS / TRUNCATE_EXISTING as the console's packages do it: the
+  // old package moved aside (not deleted) and made again empty, the old one
+  // deleted only when the new one is closed (CloseContent). One never closed
+  // (the game stopped while writing it) is put back by RestoreReplaced.
+  X_RESULT ReplaceContent(const std::string_view root_name, uint64_t xuid,
+                          const XCONTENT_AGGREGATE_DATA& data);
+  // The packages of that kind replaced and never closed put back (not one
+  // open now). Before the game looks for its packages.
+  void RestoreReplaced(uint64_t xuid, XContentType content_type, uint32_t title_id = -1);
+  void RestoreReplaced(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  // Written over in place while an old copy waits (ReplaceContent refused):
+  // that copy kept until this one is closed.
+  void AdoptReplaced(const std::string_view root_name, uint64_t xuid,
+                     const XCONTENT_AGGREGATE_DATA& data);
+  // The package written again under that root is complete: its old copy goes.
+  void CommitReplaced(const std::string_view root_name);
   X_RESULT UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT UnmountAndDeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
 
@@ -193,6 +209,14 @@ class ContentManager {
   std::unordered_map<string::string_key_case, ContentPackage*,
                      string::string_key_case::Hash>::iterator
   FindOpenPackageByData(const XCONTENT_AGGREGATE_DATA& data);
+  void RestoreReplacedIn(const std::filesystem::path& package_root);
+  // A package deleted: its old copy too, if one is kept.
+  void DropReplaced(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  std::filesystem::path ResolveReplacedPath(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  // (root name -> the old package kept until this one is closed)
+  std::unordered_map<string::string_key_case, std::filesystem::path, string::string_key_case::Hash>
+      replaced_packages_;
+
   ContentPackage* DetachPackage(std::unordered_map<string::string_key_case, ContentPackage*,
                                                    string::string_key_case::Hash>::iterator it);
 

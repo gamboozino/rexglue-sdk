@@ -39,6 +39,9 @@ static const char* kThumbnailFileName = "__thumbnail.png";
 static const char* kGameUserContentDirName = "profile";
 
 static const char* kGameContentHeaderDirName = "Headers";
+// Packages being written again: the old ones until the new is closed
+// (content_root/xuid/title_id/Replaced/content_type/file_name/).
+static const char* kReplacedDirName = "Replaced";
 
 static int content_device_id_ = 0;
 
@@ -137,6 +140,14 @@ std::filesystem::path ContentManager::ResolvePackagePath(uint64_t xuid,
   return package_root / rex::to_path(data.file_name());
 }
 
+std::filesystem::path ContentManager::ResolveReplacedPath(uint64_t xuid,
+                                                          const XCONTENT_AGGREGATE_DATA& data) {
+  auto package_path = ResolvePackagePath(xuid, data);
+  // (beside the content types, so the game's listings never see it)
+  return package_path.parent_path().parent_path() / kReplacedDirName /
+         package_path.parent_path().filename() / package_path.filename();
+}
+
 std::filesystem::path ContentManager::ResolvePackageHeaderPath(const std::string_view file_name,
                                                                uint64_t xuid, uint32_t title_id,
                                                                XContentType content_type) const {
@@ -167,6 +178,8 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
   if (title_id == kCurrentlyRunningTitleId) {
     title_id = kernel_state_->title_id();
   }
+
+  RestoreReplaced(xuid, content_type, title_id);
 
   // Search path:
   // content_root/xuid/title_id/type_name/*
@@ -212,6 +225,7 @@ std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
 }
 
 bool ContentManager::ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  RestoreReplaced(xuid, data);
   auto path = ResolvePackagePath(xuid, data);
   return std::filesystem::exists(path);
 }
@@ -379,7 +393,267 @@ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
     package = DetachPackage(it);
   }
   delete package;
+  CommitReplaced(root_name);
   return X_ERROR_SUCCESS;
+}
+
+// A package written again (ReplaceContent) keeps its old copy in
+// Replaced/<type>/<name>/, its old header as <name>.header beside it. Closed,
+// <name>.done is made first, then the old copy removed: a copy with .done is
+// garbage, one without it is put back (the new package was never finished).
+static std::filesystem::path WithSuffix(const std::filesystem::path& path, const char* suffix) {
+  auto result = path;
+  result += suffix;
+  return result;
+}
+
+static void RemoveReplacedCopy(const std::filesystem::path& replaced_path) {
+  std::error_code ec;
+  std::filesystem::remove_all(replaced_path, ec);
+  if (ec) {
+    REXLOG_WARN("content: the old copy of {} couldn't be removed ({}): kept, marked done",
+                rex::path_to_utf8(replaced_path.filename()), ec.message());
+    return;  // (.done stays: removed at the next start)
+  }
+  std::filesystem::remove(WithSuffix(replaced_path, ".header"), ec);
+  std::filesystem::remove(WithSuffix(replaced_path, ".done"), ec);
+  // (the Replaced folders too, when nothing else waits in them)
+  std::filesystem::remove(replaced_path.parent_path(), ec);
+  std::filesystem::remove(replaced_path.parent_path().parent_path(), ec);
+}
+
+void ContentManager::CommitReplaced(const std::string_view root_name) {
+  auto global_lock = global_critical_region_.Acquire();
+  auto it = replaced_packages_.find(string::string_key_case(root_name));
+  if (it == replaced_packages_.end()) {
+    return;
+  }
+  const auto replaced_path = it->second;
+  replaced_packages_.erase(it);
+  // The new package is complete: marked so before anything of the old one
+  // goes, so a removal cut short is never taken for an unfinished write.
+  auto done = rex::filesystem::OpenFile(WithSuffix(replaced_path, ".done"), "wb");
+  if (done) {
+    fclose(done);
+    RemoveReplacedCopy(replaced_path);
+  } else {
+    // (no mark: moved to a .discard name first, which a restore removes while
+    // the package is there, so a removal cut short is never put back)
+    std::error_code ec;
+    auto discard_path = WithSuffix(replaced_path, ".discard");
+    std::filesystem::remove_all(discard_path, ec);
+    std::filesystem::rename(replaced_path, discard_path, ec);
+    if (ec) {
+      REXLOG_WARN("content: {} couldn't be marked written nor moved ({}): the old copy kept",
+                  rex::path_to_utf8(replaced_path.filename()), ec.message());
+      // (still pending here, so not put back over the new one while running)
+      replaced_packages_[string::string_key_case::create(root_name)] = replaced_path;
+      return;
+    }
+    std::filesystem::remove_all(discard_path, ec);
+    std::filesystem::remove(WithSuffix(replaced_path, ".header"), ec);
+  }
+  REXLOG_INFO("content: {} written, the old copy removed", rex::path_to_utf8(replaced_path.filename()));
+}
+
+void ContentManager::AdoptReplaced(const std::string_view root_name, uint64_t xuid,
+                                   const XCONTENT_AGGREGATE_DATA& data) {
+  auto global_lock = global_critical_region_.Acquire();
+  auto replaced_path = ResolveReplacedPath(xuid, data);
+  std::error_code ec;
+  if (std::filesystem::exists(replaced_path, ec)) {
+    // (written over in place while an old copy waits: that copy is now the
+    // one before this write, removed when it's closed, as ReplaceContent's)
+    replaced_packages_[string::string_key_case::create(root_name)] = replaced_path;
+  }
+}
+
+void ContentManager::DropReplaced(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  auto global_lock = global_critical_region_.Acquire();
+  auto replaced_path = ResolveReplacedPath(xuid, data);
+  for (auto it = replaced_packages_.begin(); it != replaced_packages_.end();) {
+    it = it->second == replaced_path ? replaced_packages_.erase(it) : std::next(it);
+  }
+  std::error_code ec;
+  if (std::filesystem::exists(replaced_path, ec)) {
+    RemoveReplacedCopy(replaced_path);
+  }
+}
+
+X_RESULT ContentManager::ReplaceContent(const std::string_view root_name, uint64_t xuid,
+                                        const XCONTENT_AGGREGATE_DATA& data) {
+  // (all of it under the lock: a listing or create on another thread must
+  // never see the old copy moved aside and not yet known as being written)
+  auto global_lock = global_critical_region_.Acquire();
+  if (IsContentOpen(data)) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  if (open_packages_.count(string::string_key_case(root_name))) {
+    return X_ERROR_ALREADY_EXISTS;  // (CreateContent would refuse it too)
+  }
+  auto package_path = ResolvePackagePath(xuid, data);
+  auto replaced_path = ResolveReplacedPath(xuid, data);
+  uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
+  auto header_path =
+      ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
+  std::error_code ec;
+  if (std::filesystem::exists(replaced_path, ec)) {
+    // (one RestoreReplaced couldn't put back: kept, the package written over
+    // in place by the caller instead of deleted)
+    return X_ERROR_ALREADY_EXISTS;
+  }
+  std::filesystem::create_directories(replaced_path.parent_path(), ec);
+  // (a mark left from an earlier removal would make this copy garbage)
+  std::filesystem::remove(WithSuffix(replaced_path, ".done"), ec);
+  if (ec || std::filesystem::exists(WithSuffix(replaced_path, ".done"), ec)) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  std::filesystem::remove(WithSuffix(replaced_path, ".header"), ec);
+  if (std::filesystem::exists(header_path, ec)) {
+    std::filesystem::copy_file(header_path, WithSuffix(replaced_path, ".header"), ec);
+  }
+  // (a rename: the old files stay whole, and nothing of them is lost if the
+  // game stops before the new package is written)
+  std::filesystem::rename(package_path, replaced_path, ec);
+  if (ec) {
+    REXLOG_WARN("content: {} couldn't be moved aside to write it again ({})",
+                rex::path_to_utf8(package_path.filename()), ec.message());
+    std::filesystem::remove(WithSuffix(replaced_path, ".header"), ec);
+    return X_ERROR_ACCESS_DENIED;
+  }
+  X_RESULT result = CreateContent(root_name, xuid, data);
+  if (result != X_ERROR_SUCCESS) {
+    std::error_code ec2;
+    std::filesystem::remove_all(package_path, ec2);
+    std::filesystem::rename(replaced_path, package_path, ec2);
+    std::filesystem::remove(WithSuffix(replaced_path, ".header"), ec2);
+    return result;
+  }
+  replaced_packages_[string::string_key_case::create(root_name)] = replaced_path;
+  REXLOG_INFO("content: {} written again, the old copy kept until it's closed",
+              rex::path_to_utf8(package_path.filename()));
+  return X_ERROR_SUCCESS;
+}
+
+void ContentManager::RestoreReplaced(uint64_t xuid, XContentType content_type, uint32_t title_id) {
+  RestoreReplacedIn(ResolvePackageRoot(xuid, content_type, title_id));
+}
+
+void ContentManager::RestoreReplaced(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+  RestoreReplacedIn(ResolvePackagePath(xuid, data).parent_path());
+}
+
+void ContentManager::RestoreReplacedIn(const std::filesystem::path& package_root) {
+  auto replaced_root = package_root.parent_path() / kReplacedDirName / package_root.filename();
+  std::error_code ec;
+  if (!std::filesystem::is_directory(replaced_root, ec)) {
+    return;
+  }
+  auto global_lock = global_critical_region_.Acquire();
+  std::vector<std::filesystem::path> copies;
+  std::vector<std::filesystem::path> header_copies;
+  std::filesystem::directory_iterator iter(replaced_root, ec), iter_end;
+  for (; !ec && iter != iter_end; iter.increment(ec)) {
+    const auto& entry = *iter;
+    std::error_code ec2;
+    if (!entry.is_directory(ec2)) {
+      if (entry.path().extension() == ".header") {
+        header_copies.push_back(entry.path());
+      }
+      continue;  // (.done files: beside their copies)
+    }
+    if (entry.path().extension() != ".discard") {
+      copies.push_back(entry.path());
+    } else {
+      // (a restore cut short between its two renames)
+      auto package_path = package_root / entry.path().stem();
+      if (!std::filesystem::exists(package_path, ec2) &&
+          !std::filesystem::exists(replaced_root / entry.path().stem(), ec2)) {
+        std::filesystem::rename(entry.path(), package_path, ec2);
+      } else {
+        std::filesystem::remove_all(entry.path(), ec2);
+      }
+    }
+  }
+  // (a header copy without its package copy: a restore stopped after its
+  // renames, before the header went back)
+  for (const auto& header_copy : header_copies) {
+    std::error_code ec2;
+    auto name = header_copy.stem();
+    if (std::filesystem::exists(replaced_root / name, ec2)) {
+      continue;
+    }
+    if (!std::filesystem::exists(WithSuffix(replaced_root / name, ".done"), ec2)) {
+      auto header_path = package_root.parent_path() / kGameContentHeaderDirName /
+                         package_root.filename() / header_copy.filename();
+      if (!std::filesystem::copy_file(header_copy, header_path,
+                                      std::filesystem::copy_options::overwrite_existing, ec2)) {
+        continue;
+      }
+    }
+    std::filesystem::remove(header_copy, ec2);
+  }
+  for (const auto& old_path : copies) {
+    bool pending = false;
+    for (const auto& [root, path] : replaced_packages_) {
+      pending |= path == old_path;
+    }
+    if (pending) {
+      continue;  // (being written now)
+    }
+    std::error_code ec2;
+    if (std::filesystem::exists(WithSuffix(old_path, ".done"), ec2)) {
+      RemoveReplacedCopy(old_path);  // (the new one was finished)
+      continue;
+    }
+    // (never one mounted now)
+    auto open_path = package_root / old_path.filename();
+    bool mounted = false;
+    for (const auto& [root, package] : open_packages_) {
+      mounted |= package->package_path() == open_path;
+    }
+    if (mounted) {
+      continue;
+    }
+    // Put back with renames only: the unfinished package aside, the old in
+    // its place, and the unfinished one removed last.
+    auto package_path = package_root / old_path.filename();
+    auto discard_path = WithSuffix(old_path, ".discard");
+    std::filesystem::remove_all(discard_path, ec2);
+    bool had_package = std::filesystem::exists(package_path, ec2);
+    if (had_package) {
+      std::filesystem::rename(package_path, discard_path, ec2);
+      if (ec2) {
+        REXLOG_WARN("content: {} was left unfinished and couldn't be put back ({})",
+                    rex::path_to_utf8(package_path.filename()), ec2.message());
+        continue;
+      }
+    }
+    std::filesystem::rename(old_path, package_path, ec2);
+    if (ec2) {
+      std::error_code ec3;
+      if (had_package) {
+        std::filesystem::rename(discard_path, package_path, ec3);
+      }
+      REXLOG_WARN("content: {} was left unfinished and couldn't be put back ({})",
+                  rex::path_to_utf8(package_path.filename()), ec2.message());
+      continue;
+    }
+    auto header_copy = WithSuffix(old_path, ".header");
+    if (std::filesystem::exists(header_copy, ec2)) {
+      auto header_path = package_root.parent_path() / kGameContentHeaderDirName /
+                         package_root.filename() / WithSuffix(old_path.filename(), ".header");
+      if (std::filesystem::copy_file(header_copy, header_path,
+                                     std::filesystem::copy_options::overwrite_existing, ec2)) {
+        std::filesystem::remove(header_copy, ec2);
+      }
+    }
+    std::filesystem::remove_all(discard_path, ec2);
+    std::filesystem::remove(replaced_root, ec2);
+    std::filesystem::remove(replaced_root.parent_path(), ec2);
+    REXLOG_WARN("content: {} was being written when the game stopped: the copy before it put back",
+                rex::path_to_utf8(package_path.filename()));
+  }
 }
 
 X_RESULT ContentManager::GetContentThumbnail(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
@@ -425,6 +699,7 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
     return X_ERROR_ACCESS_DENIED;
   }
 
+  DropReplaced(xuid, data);
   auto package_path = ResolvePackagePath(xuid, data);
   std::error_code ec;
   auto dir_removed = std::filesystem::remove_all(package_path, ec);
@@ -447,15 +722,18 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
 
 X_RESULT ContentManager::UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   ContentPackage* package = nullptr;
+  std::string root_name;
   {
     auto global_lock = global_critical_region_.Acquire();
     auto it = FindOpenPackageByData(data);
     if (it == open_packages_.end()) {
       return X_ERROR_FILE_NOT_FOUND;
     }
+    root_name = std::string(it->first.view());
     package = DetachPackage(it);
   }
   delete package;
+  CommitReplaced(root_name);
   return X_ERROR_SUCCESS;
 }
 
@@ -471,6 +749,7 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
     }
   }
   delete package;
+  DropReplaced(xuid, data);
 
   // Delete phase: remove package directory and .header file
   auto package_path = ResolvePackagePath(xuid, data);
