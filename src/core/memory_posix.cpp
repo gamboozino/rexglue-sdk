@@ -118,6 +118,14 @@ size_t allocation_granularity() {
   return page_size();
 }
 
+size_t file_view_granularity() {
+  return allocation_granularity();
+}
+
+bool file_views_supported() {
+  return true;
+}
+
 uint32_t ToPosixProtectFlags(PageAccess access) {
   switch (access) {
     case PageAccess::kNoAccess:

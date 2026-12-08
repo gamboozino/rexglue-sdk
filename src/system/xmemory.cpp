@@ -95,7 +95,7 @@ void CrashDump() {
 
 Memory::Memory() {
   system_page_size_ = uint32_t(rex::memory::page_size());
-  system_allocation_granularity_ = uint32_t(rex::memory::allocation_granularity());
+  system_allocation_granularity_ = uint32_t(rex::memory::file_view_granularity());
   assert_zero(active_memory_);
   active_memory_ = this;
 }
@@ -170,13 +170,46 @@ bool Memory::Initialize() {
     }
   }
   if (!mapping_base_) {
-    REXSYS_ERROR("Unable to find a continuous block in the 64bit address space.");
+    REXSYS_ERROR("Unable to find a continuous block in the 64bit address space{}.",
+                 REX_PLATFORM_WIN32 ? " (or no VirtualAlloc2 / MapViewOfFile3: Windows before 10 1803)" : "");
     assert_always();
     return false;
   }
 #endif
   virtual_membase_ = mapping_base_;
   physical_membase_ = mapping_base_ + 0x100000000ull;
+
+#if REX_PLATFORM_WIN32
+  // The 0xE0000000 view must show the physical memory a page in, as the
+  // generated code and PhysicalHostOffset take it to (no offset added on an
+  // access): checked with a page written through the physical view, in case
+  // a system took the view's offset but rounded it (Wine, an old Windows).
+  {
+    uint8_t* physical = physical_membase_ + 0x1000;
+    uint8_t* through_e0 = virtual_membase_ + 0xE0000000u;
+    // (the physical view's first two pages, committed from its base)
+    if (!rex::memory::AllocFixed(physical_membase_, 0x2000, rex::memory::AllocationType::kCommit,
+                                 rex::memory::PageAccess::kReadWrite) ||
+        !rex::memory::AllocFixed(through_e0, 0x1000, rex::memory::AllocationType::kCommit,
+                                 rex::memory::PageAccess::kReadWrite)) {
+      REXSYS_ERROR("The guest memory's views could not be committed.");
+      assert_always();
+      return false;
+    }
+    // (volatile: the same memory at two addresses, which the compiler
+    // would take for two places and drop the first write)
+    const uint64_t mark = 0x5245584530303030ull;
+    *reinterpret_cast<volatile uint64_t*>(physical) = mark;
+    const bool matches = *reinterpret_cast<volatile uint64_t*>(through_e0) == mark;
+    *reinterpret_cast<volatile uint64_t*>(physical) = 0;
+    if (!matches) {
+      REXSYS_ERROR("The 0xE0000000 view is not a page into the physical memory: the system "
+                   "did not map it at the offset asked for.");
+      assert_always();
+      return false;
+    }
+  }
+#endif
 
   REXSYS_INFO("Guest memory arena mapped: virtual base 0x{:016X}, physical base 0x{:016X}",
               reinterpret_cast<uintptr_t>(virtual_membase_),
@@ -1878,7 +1911,7 @@ void PhysicalHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType
                               uint32_t heap_base, uint32_t heap_size, uint32_t page_size,
                               VirtualHeap* parent_heap) {
   uint32_t host_address_offset;
-  if (heap_base >= 0xE0000000 && rex::memory::allocation_granularity() > 0x1000) {
+  if (heap_base >= 0xE0000000 && rex::memory::file_view_granularity() > 0x1000) {
     host_address_offset = 0x1000;
   } else {
     host_address_offset = 0;

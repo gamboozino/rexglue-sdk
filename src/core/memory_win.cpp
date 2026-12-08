@@ -41,6 +41,10 @@ size_t allocation_granularity() {
   return value;
 }
 
+size_t file_view_granularity() {
+  return page_size();
+}
+
 DWORD ToWin32ProtectFlags(PageAccess access) {
   switch (access) {
     case PageAccess::kNoAccess:
@@ -192,32 +196,67 @@ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::pat
   CloseHandle(reinterpret_cast<HANDLE>(handle));
 }
 
+#ifdef REX_BASE_MEMORY_WIN_USE_DESKTOP_FUNCTIONS
+namespace {
+// VirtualAlloc2 and MapViewOfFile3 (Windows 10 1803), looked up at run time:
+// neither is in kernel32's import library. Null on an older Windows.
+using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
+using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+struct PlaceholderFns {
+  VirtualAlloc2Fn virtual_alloc2 = nullptr;
+  MapViewOfFile3Fn map_view_of_file3 = nullptr;
+};
+const PlaceholderFns& PlaceholderFunctions() {
+  static const PlaceholderFns fns = [] {
+    PlaceholderFns f;
+    if (HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll")) {
+      f.virtual_alloc2 = reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kernelbase, "VirtualAlloc2"));
+      f.map_view_of_file3 = reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(kernelbase, "MapViewOfFile3"));
+    }
+    return f;
+  }();
+  return fns;
+}
+}  // namespace
+#endif
+
+bool file_views_supported() {
+#ifdef REX_BASE_MEMORY_WIN_USE_DESKTOP_FUNCTIONS
+  return PlaceholderFunctions().virtual_alloc2 && PlaceholderFunctions().map_view_of_file3;
+#else
+  return true;
+#endif
+}
+
 void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
                   size_t file_offset) {
 #ifdef REX_BASE_MEMORY_WIN_USE_DESKTOP_FUNCTIONS
-  DWORD target_address_low = static_cast<DWORD>(file_offset);
-  DWORD target_address_high = static_cast<DWORD>(file_offset >> 32);
-  DWORD file_access = 0;
-  switch (access) {
-    case PageAccess::kReadOnly:
-      file_access = FILE_MAP_READ;
-      break;
-    case PageAccess::kReadWrite:
-      file_access = FILE_MAP_ALL_ACCESS;
-      break;
-    case PageAccess::kExecuteReadOnly:
-      file_access = FILE_MAP_READ | FILE_MAP_EXECUTE;
-      break;
-    case PageAccess::kExecuteReadWrite:
-      file_access = FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE;
-      break;
-    case PageAccess::kNoAccess:
-    default:
-      assert_unhandled_case(access);
-      return nullptr;
+  // A placeholder replaced by the view (VirtualAlloc2 and MapViewOfFile3,
+  // Windows 10 1803): the view's offset may then be any page, not only a
+  // multiple of the 64 KB allocation granularity as with MapViewOfFileEx.
+  // The 0xE0000000 physical view, a page into the mapping, needs that:
+  // rounded away, every guest memory access would have to test for that
+  // range and add the page back (file_view_granularity). Looked up at run
+  // time (PlaceholderFunctions).
+  const auto virtual_alloc2 = PlaceholderFunctions().virtual_alloc2;
+  const auto map_view_of_file3 = PlaceholderFunctions().map_view_of_file3;
+  if (!virtual_alloc2 || !map_view_of_file3) {
+    return nullptr;
   }
-  return MapViewOfFileEx(reinterpret_cast<HANDLE>(handle), file_access, target_address_high,
-                         target_address_low, length, base_address);
+  HANDLE process = GetCurrentProcess();
+  void* placeholder = virtual_alloc2(process, base_address, length,
+                                     MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
+  if (!placeholder) {
+    return nullptr;
+  }
+  void* mapping = map_view_of_file3(reinterpret_cast<HANDLE>(handle), process, placeholder,
+                                    ULONG64(file_offset), length, MEM_REPLACE_PLACEHOLDER,
+                                    ULONG(ToWin32ProtectFlags(access)), nullptr, 0);
+  if (!mapping) {
+    VirtualFree(placeholder, 0, MEM_RELEASE);
+    return nullptr;
+  }
+  return mapping;
 #else
   // VirtualAlloc2FromApp and MapViewOfFile3FromApp were added in 10.0.17134.0.
   // https://docs.microsoft.com/en-us/uwp/win32-and-com/win32-apis

@@ -20,6 +20,7 @@
 #include <rex/filesystem.h>
 #include <rex/logging/sink.h>
 #include <rex/logging.h>
+#include <rex/memory/utils.h>
 #include <rex/ui/overlay/achievement_toast.h>
 #include <rex/ui/overlay/achievements_overlay.h>
 #include <rex/ui/overlay/console_overlay.h>
@@ -237,6 +238,14 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
   auto status = runtime_->Setup(ppc_info_, std::move(config_));
   if (XFAILED(status)) {
     REXLOG_ERROR("Runtime setup failed: {:08X}", status);
+#if REX_PLATFORM_WIN32
+    // (The guest memory's views need VirtualAlloc2 and MapViewOfFile3:
+    // memory_win.cpp, MapFileView.)
+    if (!rex::memory::file_views_supported()) {
+      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error,
+                                "The game could not be started: it needs Windows 10 version 1803 or later.");
+    }
+#endif
     return false;
   }
 

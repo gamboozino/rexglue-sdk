@@ -63,6 +63,17 @@ size_t page_size();
 // This is likely 64KiB.
 size_t allocation_granularity();
 
+// The granularity of a file view's offset into its mapping, in bytes: what
+// Memory::MapViews can place the 0xE0000000 physical view's 4 KB offset with.
+// The page size where a view can start at any page (mmap; Windows since 10
+// 1803, MapFileView's placeholders); coarser, the offset is rounded away and
+// every guest access has to add it back (PhysicalHostOffset in xmemory.h and
+// REX_PHYS_HOST_OFFSET in the generated code, which must agree with this).
+size_t file_view_granularity();
+// Whether MapFileView can work at all here: false on a Windows without
+// VirtualAlloc2 and MapViewOfFile3 (before 10 1803), where it maps nothing.
+bool file_views_supported();
+
 enum class PageAccess {
   kNoAccess = 0,
   kReadOnly = 1 << 0,
