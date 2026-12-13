@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <queue>
@@ -22,6 +23,10 @@
 #include <SDL3/SDL.h>
 
 namespace rex::audio::sdl {
+
+// Guards SDL_InitSubSystem/SDL_QuitSubSystem(SDL_INIT_AUDIO), driver hints and
+// stream opening across threads (the game's audio recovery and host movies).
+std::mutex& AudioSubsystemMutex();
 
 class SDLAudioDriver : public AudioDriver {
  public:
@@ -37,6 +42,15 @@ class SDLAudioDriver : public AudioDriver {
                           int total_amount);
 
   void NoteCallback();
+  bool OpenStream();
+  void Recover();
+
+  // The output asking for frames far faster than they play, for seconds on end: set by the
+  // callback, acted on by SubmitFrame (the game's audio thread), never in the callback itself.
+  std::atomic<bool> runaway_{false};
+  std::atomic<uint32_t> recoveries_{0};
+  uint32_t blocked_reopens_ = 0;  // same-driver reopens while another holder keeps SDL audio open
+  std::mutex stream_mutex_ = {};
 
   rex::thread::Semaphore* semaphore_ = nullptr;
 
@@ -57,6 +71,9 @@ class SDLAudioDriver : public AudioDriver {
   bool started_ = false;
   uint32_t late_frames_ = 0;
   uint32_t max_queued_ = 0;
+  uint32_t frames_served_ = 0;  // (real and silent, since the last report)
+  uint32_t runaway_seconds_ = 0;
+  std::chrono::steady_clock::time_point first_callback_ = {};
   std::chrono::steady_clock::time_point last_callback_ = {};
   std::chrono::steady_clock::time_point last_report_ = {};
   std::chrono::steady_clock::duration max_gap_ = {};

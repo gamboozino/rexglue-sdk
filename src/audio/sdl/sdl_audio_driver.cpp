@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
@@ -29,6 +31,21 @@ REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
 
 namespace rex::audio::sdl {
 
+namespace {
+int TestRunawaySeconds() {
+  static const int seconds = [] {
+    const char* v = std::getenv("REX_TEST_AUDIO_RUNAWAY");
+    return v ? std::atoi(v) : 0;
+  }();
+  return seconds;
+}
+}  // namespace
+
+std::mutex& AudioSubsystemMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
 SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
     : AudioDriver(memory), semaphore_(semaphore) {}
 
@@ -38,6 +55,8 @@ SDLAudioDriver::~SDLAudioDriver() {
 }
 
 bool SDLAudioDriver::Initialize() {
+  std::lock_guard<std::mutex> lock(stream_mutex_);
+  std::lock_guard<std::mutex> sdl_lock(AudioSubsystemMutex());
   // Set audio category for proper OS audio handling
   SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
 
@@ -50,6 +69,11 @@ bool SDLAudioDriver::Initialize() {
   }
   sdl_initialized_ = true;
 
+  return OpenStream();
+}
+
+// The stream on the default playback device: 6 channels where it has them, else stereo.
+bool SDLAudioDriver::OpenStream() {
   SDL_AudioSpec desired_spec = {};
   SDL_AudioSpec obtained_spec = {};
   desired_spec.freq = frame_frequency_;
@@ -66,6 +90,8 @@ bool SDLAudioDriver::Initialize() {
   SDL_AudioDeviceID sdl_device = SDL_GetAudioStreamDevice(sdl_stream_);
   if (!sdl_device) {
     REXAPU_ERROR("SDL_GetAudioStreamDevice() failed: {}", SDL_GetError());
+    SDL_DestroyAudioStream(sdl_stream_);
+    sdl_stream_ = nullptr;
     return false;
   }
 
@@ -90,6 +116,8 @@ bool SDLAudioDriver::Initialize() {
     sdl_device = SDL_GetAudioStreamDevice(sdl_stream_);
     if (!sdl_device) {
       REXAPU_ERROR("SDL_GetAudioStreamDevice() failed after stereo fallback: {}", SDL_GetError());
+      SDL_DestroyAudioStream(sdl_stream_);
+      sdl_stream_ = nullptr;
       return false;
     }
   }
@@ -98,19 +126,101 @@ bool SDLAudioDriver::Initialize() {
   // first thing worth knowing when a report says the balance is wrong on one
   // speaker setup and right on another.
   const char* device_name = SDL_GetAudioDeviceName(sdl_device);
-  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch",
+  const char* driver_name = SDL_GetCurrentAudioDriver();
+  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch ({})",
               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
-              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
+              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_),
+              driver_name ? driver_name : "?");
 
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
+    SDL_DestroyAudioStream(sdl_stream_);
+    sdl_stream_ = nullptr;
     return false;
   }
 
   return true;
 }
 
+// A stream whose sound server asks for frames many times faster than they play (seen with SDL's
+// PipeWire output on an IEC958 sink after a short stall: some 2,000 frames a second where 187.5
+// play, nearly all of them silence, the sound cut out for good): opened again, on PulseAudio where
+// it was on PipeWire (PipeWire serves that too, and it kept time there). Only where the driver can
+// be changed: nothing else holds SDL's audio (a movie playing) and SDL_AUDIO_DRIVER isn't set.
+// At most three times a run (a movie holding the driver doesn't spend those tries).
+void SDLAudioDriver::Recover() {
+  std::lock_guard<std::mutex> lock(stream_mutex_);
+  if (!sdl_initialized_ || recoveries_.load(std::memory_order_relaxed) >= 3) {
+    return;
+  }
+  const char* current = SDL_GetCurrentAudioDriver();
+  const std::string was = current ? current : "";
+  if (was == "disk" || was == "dummy") {
+    recoveries_.store(3, std::memory_order_relaxed);
+    runaway_.store(false, std::memory_order_relaxed);
+    return;
+  }
+  if (sdl_stream_) {
+    SDL_DestroyAudioStream(sdl_stream_);  // (waits for a callback under way)
+    sdl_stream_ = nullptr;
+  }
+  // Drop any trigger set by a callback that was still finishing before DestroyAudioStream returned.
+  runaway_.store(false, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> sdl_lock(AudioSubsystemMutex());
+  const char* env_driver = std::getenv("SDL_AUDIO_DRIVER");
+  const bool chosen = env_driver && env_driver[0] != '\0' && TestRunawaySeconds() <= 0;
+  bool blocked = false;
+  bool switched = false;
+  if (was == "pipewire" && !chosen) {
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+      SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "pulseaudio", SDL_HINT_OVERRIDE);
+      if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        switched = true;
+      } else {
+        REXAPU_WARN("audio out: PulseAudio not available ({}), PipeWire again", SDL_GetError());
+        SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+        sdl_initialized_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
+      }
+    } else {
+      blocked = true;
+      sdl_initialized_ = SDL_InitSubSystem(SDL_INIT_AUDIO);  // (in use elsewhere: ours taken back, same driver)
+    }
+  }
+  if (!blocked || ++blocked_reopens_ > 30) {
+    recoveries_.fetch_add(1, std::memory_order_relaxed);
+  }
+  // The callback isn't running now: its counters start again.
+  started_ = false;
+  late_frames_ = max_queued_ = frames_served_ = runaway_seconds_ = 0;
+  last_callback_ = last_report_ = first_callback_ = {};
+  max_gap_ = {};
+  if (!sdl_initialized_) {
+    REXAPU_ERROR("audio out: SDL audio couldn't be opened again: {}", SDL_GetError());
+    return;
+  }
+  bool opened = OpenStream();
+  if (!opened && switched) {
+    REXAPU_WARN("audio out: PulseAudio stream failed, PipeWire again");
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+    sdl_initialized_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
+    if (sdl_initialized_) {
+      opened = OpenStream();
+    }
+  }
+  const char* now = SDL_GetCurrentAudioDriver();
+  REXAPU_WARN("audio out: running far ahead of time, the output opened again ({} -> {})", was,
+              now ? now : "?");
+  if (!opened) {
+    REXAPU_ERROR("audio out: the output couldn't be opened again");
+  }
+}
+
 void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+  if (runaway_.load(std::memory_order_relaxed) && runaway_.exchange(false)) {
+    Recover();
+  }
   const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
   float* output_frame;
   {
@@ -140,11 +250,13 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
 }
 
 void SDLAudioDriver::Shutdown() {
+  std::lock_guard<std::mutex> lock(stream_mutex_);
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
   }
   if (sdl_initialized_) {
+    std::lock_guard<std::mutex> sdl_lock(AudioSubsystemMutex());
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
     sdl_initialized_ = false;
   }
@@ -168,11 +280,35 @@ void SDLAudioDriver::NoteCallback() {
   const auto now = clock::now();
   if (last_callback_.time_since_epoch().count() != 0) {
     max_gap_ = std::max(max_gap_, now - last_callback_);
+  } else {
+    first_callback_ = now;
   }
   last_callback_ = now;
+  // (REX_TEST_AUDIO_RUNAWAY=<seconds>: taken for a runaway that long after the output opened)
+  const int test_after = TestRunawaySeconds();
+  if (test_after > 0 && recoveries_.load(std::memory_order_relaxed) == 0 &&
+      now - first_callback_ >= std::chrono::seconds(test_after)) {
+    runaway_.store(true);
+  }
   if (now - last_report_ < std::chrono::seconds(1)) {
     return;
   }
+  // Frames served a second against the 187.5 that play: four times that two seconds running
+  // is a runaway (a slow start or a catch-up after a stall is a second or less).
+  if (last_report_.time_since_epoch().count() != 0) {
+    const double seconds = std::chrono::duration<double>(now - last_report_).count();
+    const double rate = frames_served_ / seconds;
+    runaway_seconds_ = rate > 4.0 * frame_frequency_ / channel_samples_ ? runaway_seconds_ + 1 : 0;
+    if (test_after > 0) {
+      REXAPU_INFO("audio out (test): {:.0f} frames a second", rate);
+    }
+    if (runaway_seconds_ == 2) {
+      REXAPU_WARN("audio out: {:.0f} frames a second asked for, {:.1f} play", rate,
+                  double(frame_frequency_) / channel_samples_);
+      runaway_.store(true);
+    }
+  }
+  frames_served_ = 0;
   const auto gap_ms = std::chrono::duration<double, std::milli>(max_gap_).count();
   if (late_frames_ || gap_ms > 50.0) {
     REXAPU_WARN("audio out: {} late frames (played as silence), longest callback gap {:.1f} ms, queue up to {}",
@@ -216,6 +352,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       if (driver->started_) {
         driver->late_frames_++;
       }
+      driver->frames_served_++;
       std::memset(data, 0, len);
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
@@ -224,6 +361,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       additional_amount -= len;
     } else {
       driver->started_ = true;
+      driver->frames_served_++;
       driver->max_queued_ = std::max(driver->max_queued_, uint32_t(driver->frames_queued_.size()));
       auto buffer = driver->frames_queued_.front();
       driver->frames_queued_.pop();
