@@ -752,3 +752,43 @@ TEST_CASE("LookupHeapByType selects correct heap", "[memory][heap]") {
     // Should be vC0000000 heap
   }
 }
+
+TEST_CASE("Physical guest pointer respects host page granularity",
+          "[memory][physical][host_pages]") {
+  auto& memory = GetTestMemory();
+
+  auto* heap = MutableHeap(memory.LookupHeap(0xE0000000));
+  REQUIRE(heap != nullptr);
+
+  uint32_t addr = 0;
+  REQUIRE(heap->Alloc(
+      4096, 4096,
+      rex::memory::kMemoryAllocationReserve |
+          rex::memory::kMemoryAllocationCommit,
+      rex::memory::kMemoryProtectRead |
+          rex::memory::kMemoryProtectWrite,
+      false, &addr));
+
+  auto* translated = memory.TranslateVirtual<uint8_t*>(addr);
+  auto* direct = rex::memory::GuestPtr<uint8_t*>(
+      memory.virtual_membase(), addr);
+
+  CHECK(direct == translated);
+
+  auto* physical = memory.TranslatePhysical<uint8_t*>(
+      addr - 0xE0000000u + 0x1000u);
+
+  volatile uint8_t* guest = translated;
+  volatile uint8_t* alias = physical;
+
+  const uint8_t original = *guest;
+
+  *guest = 0xA5;
+  CHECK(*alias == 0xA5);
+
+  *alias = 0x5A;
+  CHECK(*guest == 0x5A);
+
+  *guest = original;
+  heap->Release(addr, nullptr);
+}
