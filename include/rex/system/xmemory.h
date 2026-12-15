@@ -37,7 +37,19 @@ namespace rex::memory::detail {
 ///   - Windows:         4KB (views replace placeholders) -> no offset
 ///   - macOS arm64:    16KB granularity  -> offset
 ///   - macOS x86_64:    4KB granularity  -> no offset
-///   - Linux (any):     4KB granularity  -> no offset (mmap handles it natively)
+///   - Linux:          runtime file-view granularity determines offset
+#if REX_PLATFORM_LINUX
+inline u32 PhysicalHostOffset(u32 guest_addr) noexcept {
+  if (guest_addr < 0xE0000000u)
+    return 0u;
+
+  static const u32 offset =
+      rex::memory::file_view_granularity() > 0x1000
+          ? 0x1000u : 0u;
+
+  return offset;
+}
+#else
 constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
 #if REX_PLATFORM_MAC && defined(__aarch64__)
   return (guest_addr >= 0xE0000000u) ? 0x1000u : 0u;
@@ -45,6 +57,7 @@ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
   return 0u;
 #endif
 }
+#endif
 
 }  // namespace rex::memory::detail
 
